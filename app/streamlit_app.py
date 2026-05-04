@@ -1,8 +1,10 @@
 import io
 import textwrap
+import time
 from datetime import datetime
 
 import matplotlib.pyplot as plt
+import numpy as np
 import requests
 import streamlit as st
 from matplotlib.backends.backend_pdf import PdfPages
@@ -19,6 +21,10 @@ def _setup_state():
         st.session_state.history = []
     if "backend_status" not in st.session_state:
         st.session_state.backend_status = "Unknown"
+    if "batch_results" not in st.session_state:
+        st.session_state.batch_results = []
+    if "camera_enabled" not in st.session_state:
+        st.session_state.camera_enabled = False
 
 
 def _get_score(prediction):
@@ -225,6 +231,53 @@ def _build_pdf_report(history_items):
     return pdf_buffer.getvalue()
 
 
+def _get_image_quality_metrics(image):
+    gray = np.array(image.convert("L"), dtype=np.float32)
+    brightness = float(gray.mean())
+    contrast = float(gray.std())
+
+    # Lightweight sharpness proxy from average gradient magnitude.
+    grad_x = np.abs(np.diff(gray, axis=1)).mean() if gray.shape[1] > 1 else 0.0
+    grad_y = np.abs(np.diff(gray, axis=0)).mean() if gray.shape[0] > 1 else 0.0
+    sharpness = float((grad_x + grad_y) / 2.0)
+
+    brightness_score = min(max((brightness - 40.0) / 160.0, 0.0), 1.0)
+    contrast_score = min(max(contrast / 64.0, 0.0), 1.0)
+    sharpness_score = min(max(sharpness / 25.0, 0.0), 1.0)
+    overall_score = 0.35 * brightness_score + 0.3 * contrast_score + 0.35 * sharpness_score
+
+    if overall_score >= 0.75:
+        verdict = "Excellent"
+    elif overall_score >= 0.5:
+        verdict = "Good"
+    else:
+        verdict = "Needs Improvement"
+
+    return {
+        "brightness": brightness,
+        "contrast": contrast,
+        "sharpness": sharpness,
+        "score": overall_score,
+        "verdict": verdict,
+    }
+
+
+def _predict_from_bytes(image_bytes, filename, mime_type):
+    files = {"file": (filename, image_bytes, mime_type or "image/png")}
+    start_time = time.perf_counter()
+    response = requests.post(SERVER_URL, files=files, timeout=60)
+    latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+    return response, latency_ms
+
+
+def _parse_confidence_percent(confidence_text):
+    clean = str(confidence_text).replace("%", "").strip()
+    try:
+        return float(clean)
+    except ValueError:
+        return 0.0
+
+
 def _inject_styles():
     st.markdown(
         """
@@ -307,7 +360,7 @@ m1, m2, m3, m4 = st.columns(4)
 m1.metric("Predictions in Session", len(st.session_state.history))
 m2.metric("Backend Status", st.session_state.backend_status)
 m3.metric("Model Pipeline", "ARR + Transformer")
-m4.metric("Supported Formats", "JPG/PNG")
+m4.metric("Supported Formats", "JPG/JPEG/PNG")
 
 left_col, right_col = st.columns([1.05, 0.95], gap="large")
 with left_col:
@@ -319,6 +372,15 @@ with left_col:
         help="Best results come from a clear side-profile image in good lighting.",
     )
     run_predict = st.button("Analyze Breed", type="primary", use_container_width=True)
+    st.session_state.camera_enabled = st.checkbox("Enable Camera Mode", value=st.session_state.camera_enabled)
+    camera_image = None
+    run_camera_predict = False
+    if st.session_state.camera_enabled:
+        camera_image = st.camera_input("Capture from camera", key="camera_capture_input")
+        run_camera_predict = st.button("Analyze Camera Image", use_container_width=True)
+        if st.button("Turn Camera Off", use_container_width=True):
+            st.session_state.camera_enabled = False
+            st.rerun()
     st.caption("Tip: Use high-quality images for stronger confidence values.")
     st.markdown("</div>", unsafe_allow_html=True)
 
@@ -334,8 +396,21 @@ with right_col:
     )
     st.markdown("</div>", unsafe_allow_html=True)
 
+    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+    st.subheader("Batch Analysis")
+    batch_files = st.file_uploader(
+        "Upload multiple images",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key="batch_uploader",
+        help="Analyze multiple images in one run for demo-ready comparisons.",
+    )
+    run_batch = st.button("Run Batch Prediction", use_container_width=True)
+    st.markdown("</div>", unsafe_allow_html=True)
+
 if uploaded_file is not None:
     image = Image.open(uploaded_file)
+    quality_metrics = _get_image_quality_metrics(image)
     preview_col, guide_col = st.columns([1.2, 0.8], gap="large")
     with preview_col:
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
@@ -343,10 +418,15 @@ if uploaded_file is not None:
         st.markdown("</div>", unsafe_allow_html=True)
     with guide_col:
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-        st.markdown("#### Quality Checklist")
-        st.checkbox("Animal is centered", value=True, disabled=True)
-        st.checkbox("Image is bright and clear", value=True, disabled=True)
-        st.checkbox("Low background noise", value=True, disabled=True)
+        st.markdown("#### Image Quality Estimator")
+        q1, q2 = st.columns(2)
+        q1.metric("Brightness", f"{quality_metrics['brightness']:.1f}")
+        q2.metric("Contrast", f"{quality_metrics['contrast']:.1f}")
+        q3, q4 = st.columns(2)
+        q3.metric("Sharpness", f"{quality_metrics['sharpness']:.1f}")
+        q4.metric("Quality", quality_metrics["verdict"])
+        st.progress(float(quality_metrics["score"]))
+        st.caption("This pre-check helps estimate if the image is suitable for accurate prediction.")
         st.markdown("</div>", unsafe_allow_html=True)
 
 if uploaded_file is not None and run_predict:
@@ -354,10 +434,9 @@ if uploaded_file is not None and run_predict:
         image = Image.open(uploaded_file)
         img_bytes = io.BytesIO()
         image.save(img_bytes, format="PNG")
-        files = {"file": (uploaded_file.name, img_bytes.getvalue(), uploaded_file.type)}
 
         try:
-            response = requests.post(SERVER_URL, files=files, timeout=60)
+            response, latency_ms = _predict_from_bytes(img_bytes.getvalue(), uploaded_file.name, uploaded_file.type)
             if response.status_code != 200:
                 st.error(f"Server error ({response.status_code})")
                 st.text(response.text)
@@ -379,6 +458,7 @@ if uploaded_file is not None and run_predict:
                     info_col1.metric("Animal Type", result.get("animal_type", "N/A"))
                     info_col2.metric("Gatekeeper", result.get("gatekeeper_confidence", "N/A"))
                     info_col3.metric("Top Breed", top.get("breed", "N/A"))
+                    st.caption(f"Inference latency: {latency_ms} ms")
 
                     if preds:
                         st.success(f"Best Match: {top.get('breed', 'N/A')} ({top.get('confidence', '0.00%' )})")
@@ -452,14 +532,154 @@ if uploaded_file is not None and run_predict:
         except Exception as exc:
             st.error(f"Unexpected error: {exc}")
 
+if camera_image is not None and run_camera_predict:
+    with st.spinner("Running prediction for camera capture..."):
+        try:
+            camera_bytes = camera_image.getvalue()
+            response, latency_ms = _predict_from_bytes(camera_bytes, "camera_capture.png", "image/png")
+            if response.status_code != 200:
+                st.error(f"Server error ({response.status_code})")
+                st.text(response.text)
+            else:
+                result = response.json()
+                _add_history_entry("camera_capture.png", result)
+                pred_type = result.get("prediction_type")
+                preds = result.get("predictions", [])
+                top = preds[0] if preds else {}
+                st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+                st.subheader("Camera Prediction")
+                st.metric("Prediction Type", pred_type or "Unknown")
+                st.metric("Top Breed", top.get("breed", "N/A"))
+                st.metric("Latency", f"{latency_ms} ms")
+                if top:
+                    st.success(f"Best Match: {top.get('breed', 'N/A')} ({top.get('confidence', 'N/A')})")
+                if pred_type == "Invalid Image":
+                    st.warning(result.get("message", "Camera image rejected by gatekeeper."))
+                elif pred_type == "Low Confidence":
+                    st.warning(result.get("message", "Low confidence result."))
+                st.markdown("</div>", unsafe_allow_html=True)
+        except Exception as exc:
+            st.error(f"Camera prediction failed: {exc}")
+
+if run_batch and batch_files:
+    batch_rows = []
+    with st.spinner(f"Running batch prediction for {len(batch_files)} image(s)..."):
+        for item in batch_files:
+            try:
+                img = Image.open(item)
+                buff = io.BytesIO()
+                img.save(buff, format="PNG")
+                response, latency_ms = _predict_from_bytes(buff.getvalue(), item.name, item.type)
+                if response.status_code != 200:
+                    batch_rows.append(
+                        {
+                            "File": item.name,
+                            "Status": f"Error {response.status_code}",
+                            "Top Breed": "N/A",
+                            "Confidence": "N/A",
+                            "Latency (ms)": latency_ms,
+                        }
+                    )
+                    continue
+
+                result = response.json()
+                _add_history_entry(item.name, result)
+                preds = result.get("predictions", [])
+                top = preds[0] if preds else {}
+                quality = _get_image_quality_metrics(img)
+                batch_rows.append(
+                    {
+                        "File": item.name,
+                        "Status": result.get("prediction_type", "Unknown"),
+                        "Top Breed": top.get("breed", "N/A"),
+                        "Confidence": top.get("confidence", "N/A"),
+                        "Quality Score": f"{quality['score'] * 100:.1f}%",
+                        "Latency (ms)": latency_ms,
+                    }
+                )
+            except Exception as exc:
+                batch_rows.append(
+                    {
+                        "File": item.name,
+                        "Status": "Processing Error",
+                        "Top Breed": "N/A",
+                        "Confidence": str(exc),
+                        "Quality Score": "N/A",
+                        "Latency (ms)": "N/A",
+                    }
+                )
+    st.session_state.batch_results = batch_rows
+
+if st.session_state.batch_results:
+    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+    st.subheader("Batch Results")
+    st.dataframe(st.session_state.batch_results, use_container_width=True)
+    success_rows = [row for row in st.session_state.batch_results if row["Status"] in ("Breed", "Low Confidence")]
+    if success_rows:
+        breeds = {}
+        for row in success_rows:
+            breed_name = row.get("Top Breed", "N/A")
+            breeds[breed_name] = breeds.get(breed_name, 0) + 1
+        fig_batch, ax_batch = plt.subplots(figsize=(8, 3.5))
+        ax_batch.bar(breeds.keys(), breeds.values(), color="#3f8fdc")
+        ax_batch.set_title("Batch Top-Breed Distribution")
+        ax_batch.set_ylabel("Count")
+        ax_batch.grid(axis="y", alpha=0.2)
+        st.pyplot(fig_batch, clear_figure=True, use_container_width=True)
+
+        # Status vs breed heat-style matrix for stronger batch comparison.
+        status_order = ["Breed", "Low Confidence", "Invalid Image", "Processing Error"]
+        breed_labels = sorted(set(row.get("Top Breed", "N/A") for row in st.session_state.batch_results))
+        matrix = np.zeros((len(status_order), max(len(breed_labels), 1)))
+        label_to_idx = {label: idx for idx, label in enumerate(breed_labels)}
+        for row in st.session_state.batch_results:
+            status = row.get("Status", "Unknown")
+            breed = row.get("Top Breed", "N/A")
+            if status in status_order and breed in label_to_idx:
+                matrix[status_order.index(status), label_to_idx[breed]] += 1
+        if breed_labels:
+            fig_matrix, ax_matrix = plt.subplots(figsize=(8.5, 3.8))
+            im = ax_matrix.imshow(matrix, cmap="Blues", aspect="auto")
+            ax_matrix.set_xticks(np.arange(len(breed_labels)))
+            ax_matrix.set_xticklabels(breed_labels, rotation=30, ha="right")
+            ax_matrix.set_yticks(np.arange(len(status_order)))
+            ax_matrix.set_yticklabels(status_order)
+            ax_matrix.set_title("Batch Comparison: Status vs Top Breed")
+            for i in range(matrix.shape[0]):
+                for j in range(matrix.shape[1]):
+                    ax_matrix.text(j, i, int(matrix[i, j]), ha="center", va="center", color="#0f2a43", fontsize=9)
+            plt.colorbar(im, ax=ax_matrix, fraction=0.03, pad=0.02)
+            st.pyplot(fig_matrix, clear_figure=True, use_container_width=True)
+
+        # Best sample selector using confidence + quality combined score.
+        scored_rows = []
+        for row in success_rows:
+            conf_val = _parse_confidence_percent(row.get("Confidence", "0"))
+            q_val = _parse_confidence_percent(row.get("Quality Score", "0"))
+            combined = 0.7 * conf_val + 0.3 * q_val
+            scored_rows.append((combined, row))
+        if scored_rows:
+            best_score, best_row = sorted(scored_rows, key=lambda x: x[0], reverse=True)[0]
+            st.markdown("#### Best Sample (Auto-Selected)")
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("File", best_row.get("File", "N/A"))
+            c2.metric("Top Breed", best_row.get("Top Breed", "N/A"))
+            c3.metric("Confidence", best_row.get("Confidence", "N/A"))
+            c4.metric("Combined Score", f"{best_score:.1f}")
+    st.markdown("</div>", unsafe_allow_html=True)
+
 if uploaded_file is None:
     st.info("Upload an image and click Analyze Breed to start.")
 
 st.markdown("### Prediction History")
 if st.session_state.history:
-    history_tab1, history_tab2 = st.tabs(["Recent Predictions", "History Analytics"])
+    history_tab1, history_tab2, history_tab3 = st.tabs(["Recent Predictions", "History Analytics", "Model Info"])
     with history_tab1:
+        query = st.text_input("Search history by file/breed/type", placeholder="e.g., cattle, image_01, low confidence")
         for item in reversed(st.session_state.history):
+            searchable_text = f"{item['file']} {item['top_breed']} {item['prediction_type']}".lower()
+            if query and query.lower() not in searchable_text:
+                continue
             st.markdown(
                 f"**{item['timestamp']}** | `{item['file']}` | "
                 f"{item['prediction_type']} | {item['top_breed']} ({item['top_confidence']})"
@@ -476,6 +696,21 @@ if st.session_state.history:
             ax_hist.set_ylabel("Count")
             ax_hist.grid(axis="y", alpha=0.2)
             st.pyplot(fig_hist, clear_figure=True, use_container_width=True)
+        confidence_values = []
+        for item in st.session_state.history:
+            conf_text = str(item.get("top_confidence", "0")).replace("%", "").strip()
+            try:
+                confidence_values.append(float(conf_text))
+            except ValueError:
+                pass
+        if confidence_values:
+            st.metric("Average Top Confidence", f"{(sum(confidence_values) / len(confidence_values)):.2f}%")
+    with history_tab3:
+        st.markdown("#### Runtime Model Settings")
+        st.markdown("- Gatekeeper threshold: `0.60`")
+        st.markdown("- Breed minimum confidence: `0.35`")
+        st.markdown("- Fusion weights: `ARR=0.60`, `Transformer=0.40`")
+        st.caption("These are the active backend settings used by the inference logic.")
 
     report_pdf = _build_pdf_report(st.session_state.history)
     st.download_button(
